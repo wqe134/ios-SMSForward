@@ -1,24 +1,117 @@
-# SMSForward（巨魔版短信转发）v2.1
+# SMSForward
 
-iOS 15 + TrollStore 单机短信转发：只读打开 `/var/mobile/Library/SMS/sms.db`，监听数据库变更读取新短信，**可同时启用多个渠道**推送到 Bark / PushPlus / 邮箱(SMTP) / 通用 Webhook / 飞书 / 企业微信 / 钉钉 / Telegram，并支持**按渠道的关键词路由**。
+> iOS 15 + TrollStore 短信自动转发工具：只读本机 `sms.db`，后台守护监听新短信，支持 **8 个推送渠道同时通知** 与 **按渠道关键词路由**。
 
-## 文件结构
+![Platform](https://img.shields.io/badge/Platform-iOS%2015.0%2B-blue)
+![Requirement](https://img.shields.io/badge/Requires-TrollStore-orange)
+![Language](https://img.shields.io/badge/Language-Objective--C-lightgrey)
+![Version](https://img.shields.io/badge/Version-2.1-green)
 
-| 文件 | 说明 |
-|---|---|
-| `main.m` | 程序入口：`--daemon` 进入后台守护进程，否则启动 UIKit 界面 |
-| `UI.h` / `UI.m` | `PasteTextField`（保留长按粘贴，无独立粘贴按钮）、`ViewController`（多渠道配置界面）、`AppDelegate` |
-| `ForwardEngine.h` / `ForwardEngine.m` | 核心引擎：配置读写、多渠道选择与关键词路由、启停、轮询 / kqueue 事件监听、各渠道推送、守护心跳与状态 |
-| `SMSStore.h` / `SMSStore.m` | 只读 `sms.db` 读取器（表结构自适应、增量查询、attributedBody 文本解析） |
-| `SMTPClient.h` / `SMTPClient.m` | 精简 SMTP 客户端（465 隐式 TLS / 其他端口 STARTTLS，AUTH LOGIN/PLAIN） |
-| `Common.h` / `Common.m` | 渠道枚举与名称、配置键、字符串 / 时间 / UTF-8 截断 / HMAC-SHA256 工具、共享状态目录、PID 文件与 `posix_spawn` 启停守护进程 |
-| `Info.plist` | 应用信息（`NSAllowsArbitraryLoads`，无后台模式声明、无静音音频保活） |
-| `entitlements.plist` | TrollStore 保留的四个 entitlement（platform-application / no-sandbox / Messages / MessagesMetaData） |
-| `build.sh` | Linux 下用 clang + ld64.lld + ldid + theos SDK 构建 IPA |
+## 简介
 
-模块依赖方向：`main.m` → `UI` / `ForwardEngine` → `SMSStore` / `SMTPClient` → `Common`；无循环依赖。
+SMSForward 是一个面向 **iOS 15 + TrollStore（巨魔）** 的本地短信转发工具。它利用 TrollStore 保留的 entitlements 以只读方式访问系统短信数据库 `/var/mobile/Library/SMS/sms.db`，通过独立后台守护进程监听新短信，并把短信同时推送到多个渠道。
 
-## 重新构建（Linux，无需 Mac）
+无需越狱、无需 Apple 开发者账号、无需中转服务器：短信内容和推送凭证只保存在本机，直接发往你自己配置的渠道。
+
+## 功能特性
+
+- **直读短信数据库**：只读打开 `sms.db`，表结构自适应，支持解析 `attributedBody`，不修改短信数据。
+- **事件驱动监听**：后台守护进程通过 kqueue 监听 `sms.db-wal` 变更（300ms 去抖），并保留 10 秒兜底轮询与 WAL 重建自动恢复。
+- **多通道同时通知**：Bark、PushPlus、邮箱、通用 Webhook、飞书、企业微信、钉钉、Telegram 可任意组合同时启用；每个渠道独立重试，单个渠道失败不影响其他渠道。
+- **按渠道关键词路由**：每个渠道可单独设置关键词（逗号/分号/换行分隔），按「发件人 + 正文」匹配，留空则全部转发。
+- **过滤开关**：只转发验证码短信、只转发 SMS（忽略 iMessage）两个全局开关。
+- **断点续传**：按 `ROWID` 增量读取，`lastRowid` 跨进程持久化；首次启动默认从最新位置开始（跳过历史短信）。
+- **守护存活可见性**：守护进程每 3 秒写入心跳，App 显示 PID、心跳时间、运行时长；心跳超时或守护停止时变红告警并显示上次心跳时间。
+- **完善的渠道配置**：飞书/钉钉支持加签密钥；PushPlus 支持公众号 / 微信ClawBot / 新消息ClawBot；通知文本超长时按渠道限制自动截断。
+- **配置兼容**：v1 的单通道配置首次启动自动迁移到 v2 多渠道配置。
+
+## 支持渠道
+
+| 渠道 | 配置内容 | 说明 |
+|---|---|---|
+| **Bark** | Bark 推送地址 | 支持官方地址或自建 Bark 服务 |
+| **PushPlus** | token 或完整 send 地址 | 可选发送渠道：公众号（默认）/ 微信ClawBot / 新消息ClawBot |
+| **邮箱 (SMTP)** | SMTP 服务器、端口、发件邮箱、授权码、收件邮箱 | 465 端口隐式 TLS，其他端口自动 STARTTLS；密码填授权码/应用专用密码 |
+| **通用 Webhook** | 任意 HTTP(S) 地址 | POST JSON：`title` / `body` / `text` / `from` / `service` / `time` |
+| **飞书** | 群机器人 Webhook，可选加签密钥 | `msg_type=text`，支持飞书签名校验 |
+| **企业微信** | 群机器人 Webhook | `msgtype=text`，正文按 1800 字节 UTF-8 截断 |
+| **钉钉** | 群机器人 Webhook，可选加签密钥 | `msgtype=text`，支持加签（`timestamp` + `sign`） |
+| **Telegram** | Bot Token + Chat ID | 调用 `sendMessage`，支持个人/群/频道，正文按 3800 字符截断 |
+
+### PushPlus ClawBot 说明
+
+在 PushPlus 渠道卡片中选择「PushPlus 发送渠道」：
+
+- **公众号(默认)**：不传 `channel`，走默认微信公众号推送。
+- **微信ClawBot**：`channel=clawbot`。需先在 PushPlus 个人中心 → 渠道配置绑定微信 ClawBot 并主动发消息激活；微信官方限制每下发 10 次及每 24 小时需主动发起一次对话。
+- **新消息ClawBot**：`channel=cmcc`。中国移动 5G 消息「新消息ClawBot」应用号，以短信形式免费推送到中国移动手机；需先在 PushPlus 个人中心 → 渠道配置 → 新消息ClawBot 粘贴 `ak_` / `app_` 开头的 Channel API Key 完成绑定，仅支持中国移动号码。
+
+## 关键词路由
+
+每个渠道都可以设置一组关键词：
+
+- 用逗号 `,`、中文逗号 `，`、分号 `;` / `；` 或换行分隔，例如：`验证码, 银行, 消费`
+- 命中规则：**发件人** 或 **短信正文** 包含任一关键词（不区分大小写）即转发到该渠道
+- 留空表示该渠道接收全部转发短信
+- 未命中任何渠道的短信会记录日志「未命中任何渠道关键词，已跳过」
+
+示例：
+
+- Bark：`验证码` → 只推送验证码短信
+- Telegram：`银行,消费` → 只推送银行/消费类短信
+- 飞书：留空 → 接收所有短信
+
+## 后台守护与存活状态
+
+App 通过 `posix_spawn` 以 `--daemon` 启动同一份可执行文件作为独立后台守护进程（独立进程组、stdio 重定向到 `/dev/null`）：
+
+- 守护进程负责读取新短信、路由、推送与重试
+- 每 3 秒向 `/tmp/smsforward/helper.status` 写入心跳（`pid` / `sent` / `fail` / `rowid` / `channels` / `started` / `time` 等）
+- 配置、PID、断点、日志分别写入 `/tmp/smsforward/config.plist`、`helper.pid`、`lastrowid`、`smsforward.log`
+- App 前台每秒读取状态：显示心跳时间与运行时长，心跳超过 30 秒未更新会显示「⚠ 守护进程在但心跳已停」；守护未运行但配置为运行状态时状态栏变红，并显示上次心跳时间
+- 守护进程每轮检查 App 包是否仍存在，App 被卸载后自动退出
+
+> 限制：TrollStore 不提供 root / launchd，系统重启或守护进程被系统回收后不会自动拉起。此时重新打开 App 即会自动恢复监听（状态栏会有红色提示与上次心跳时间）。
+
+## 工作原理
+
+```
+┌────────────────────────────── iPhone (iOS 15 + TrollStore) ──────────────────────────────┐
+│                                                                                          │
+│  /var/mobile/Library/SMS/sms.db                                                          │
+│        │ (只读 + kqueue 监听 -wal，300ms 去抖 + 10s 兜底轮询)                              │
+│        ▼                                                                                 │
+│  SMSForward --daemon 守护进程                                                             │
+│    ├─ SMSStore：ROWID 增量读取、attributedBody 解析、schema 自适应                         │
+│    ├─ 过滤：onlySMS / onlyOTP / 关键词路由                                                │
+│    └─ 多渠道发送（独立重试 + 按渠道 UTF-8 安全截断）                                        │
+│         ├─ Bark / PushPlus / 邮箱 / 通用 Webhook                                           │
+│         └─ 飞书 / 企业微信 / 钉钉 / Telegram                                               │
+│                                                                                          │
+│  前台 App（UIKit）：配置界面 / 启停控制 / 运行日志 / 心跳状态，每 1.2s 刷新                 │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## 安装
+
+### 方式一：下载 Release
+
+前往本仓库的 **Releases** 页面下载 `SMSForward.ipa`，发送到 iPhone 后用 **TrollStore** 打开并安装。
+
+### 方式二：GitHub Actions 云端编译（无需 Mac）
+
+仓库已内置 `.github/workflows/build-ipa.yml`，使用 GitHub 的 macOS runner 编译并签名：
+
+1. 把本项目全部文件上传到 GitHub 仓库根目录（包含隐藏的 `.github/` 目录）。
+2. 进入 **Actions → Build TrollStore IPA → Run workflow**；或 push 到 `main` / `master` 自动触发；或推送 tag（如 `v2.1`）自动创建 Release。
+3. 在运行记录底部 **Artifacts** 下载 `SMSForward-ipa`（含 `SMSForward.ipa` 与 `.sha256`）。
+4. 用 TrollStore 安装 IPA。
+
+> 建议使用 Public 仓库（Actions 分钟数免费）；Private 仓库的 macOS runner 消耗 10 倍分钟数。
+
+### 方式三：本地构建
+
+Linux 下使用 `clang + ld64.lld + ldid + theos SDK` 构建，无需 Mac：
 
 ```bash
 # 1. 下载精简 SDK（约 16 MB）并解压
@@ -26,83 +119,106 @@ curl -L -o iPhoneOS15.6.sdk.tar.xz \
   https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS15.6.sdk.tar.xz
 tar -xJf iPhoneOS15.6.sdk.tar.xz
 
-# 2. 编译 ldid（签名工具）
+# 2. 编译 ldid
 git clone --depth 1 https://github.com/ProcursusTeam/ldid.git && make -C ldid
 
 # 3. 构建
 IOS_SDK="$PWD/iPhoneOS15.6.sdk" LDID="$PWD/ldid/ldid" ./build.sh
 ```
 
-## 用 GitHub Actions 云端编译 IPA（无需 Mac/Linux）
+产物位于 `out/SMSForward.ipa`。macOS 本地构建可参考工作流中的 `clang + codesign` 步骤。
 
-仓库已内置 `.github/workflows/build-ipa.yml`，使用 GitHub 的 macOS runner（自带 Xcode + iOS SDK）编译并 ad-hoc 签名（保留 TrollStore entitlements），无需本地环境：
+## 使用说明
 
-1. 在 GitHub 新建仓库（建议 Public，Actions 分钟数免费；Private 仓库会消耗 macOS 10 倍分钟数）。
-2. 把本项目**目录内的全部文件**（包含隐藏目录 `.github/`）上传到仓库根目录并提交；或直接上传 `SMSForward-v2.1-github-ready.zip` 解压后的内容。
-3. 触发编译：
-   - 手动：仓库 **Actions** → **Build TrollStore IPA** → **Run workflow**；
-   - 或每次 push 到 `main` / `master` 自动编译；
-   - 或推 tag（如 `git tag v2.1 && git push origin v2.1`）自动编译并创建 Release。
-4. 等待约 1–2 分钟，在 Actions 运行页面底部 **Artifacts** 下载 `SMSForward-ipa`（包含 `SMSForward.ipa` 和 `.sha256`）；如果是 tag 构建，也可直接在 Releases 下载。
-5. 把 `SMSForward.ipa` 发到 iPhone，用 **TrollStore** 打开安装即可。
+1. 用 TrollStore 安装并打开 **短信转发** App。
+2. 在顶部状态卡片确认「数据库：可读」。
+3. 在需要的渠道卡片中打开开关，填写该渠道配置（可同时开启多个渠道）。
+4. 每个渠道可按需填写「关键词路由」，不填表示全部转发。
+5. 点击 **发送测试推送（所有已启用渠道）**，确认每个已启用渠道都能收到测试消息。
+6. 点击 **开始监听**，App 会启动后台守护进程；状态栏出现 `后台守护运行中（PID … · 心跳 … 秒前 · 已运行 …）` 即表示运行正常。
+7. 如需停止，点击 **停止监听**。
 
-工作流核心步骤（也可本地参考）：
+修改任一配置后，若守护进程正在运行，会自动重启守护以加载新配置。
 
-```bash
-SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-mkdir -p build/Payload/SMSForward.app
-clang -target arm64-apple-ios15.0 -isysroot "$SDK" -I. -fobjc-arc -O2 -fblocks \
-  Common.m SMSStore.m SMTPClient.m ForwardEngine.m UI.m main.m \
-  -framework UIKit -framework Foundation -framework CFNetwork -lsqlite3 \
-  -o build/Payload/SMSForward.app/SMSForward
-cp Info.plist AppIcon60x60@2x.png AppIcon60x60@3x.png build/Payload/SMSForward.app/
-printf 'APPL????' > build/Payload/SMSForward.app/PkgInfo
-codesign --force --sign - --timestamp=none --generate-entitlement-der \
-  --entitlements entitlements.plist build/Payload/SMSForward.app
-(cd build && zip -qry ../SMSForward.ipa Payload)
+### 通用 Webhook 请求格式
+
+```json
+{
+  "title": "短信 · 10086",
+  "body": "短信正文",
+  "text": "短信 · 10086\n短信正文\n时间：12-24 14:30 · SMS",
+  "from": "10086",
+  "service": "SMS",
+  "time": "12-24 14:30"
+}
 ```
 
-## 实现要点
+请求方法为 `POST`，`Content-Type: application/json; charset=utf-8`。
 
-- 数据库只读（`SQLITE_OPEN_READONLY` + `PRAGMA query_only=ON`；若 WAL 导致只读句柄打不开则退回读写句柄并保持 query_only）。
-- 表结构自适应：用 `PRAGMA table_info(message)` 动态判断 `text / subject / service / address / handle_id / attributedBody` 是否存在，发件人优先 `address`，否则关联 `handle.id`。
-- 轮询：按 `ROWID` 自增读取 `is_from_me = 0` 的新记录，`lastRowid` 存入 `NSUserDefaults` 断点续传。前台监听为 1.5 秒定时器；后台守护进程为事件驱动（kqueue）。
-- 后台：App 以 `--daemon` 参数 `posix_spawn` 拉起同一份已签名可执行文件（独立进程组、stdio 重定向 `/dev/null`），守护进程负责轮询与推送，PID/配置/断点/状态/日志写入 `/tmp/smsforward/`（回退到临时目录或 Caches）。App 前台仅作控制台每 1.2 秒读取状态与日志；停止/改配置时向守护进程发 SIGTERM 并重启；守护进程每轮检查 App 包仍在，卸载后自动退出。
-- **多通道同时通知**：8 个渠道可任意组合同时启用；每条新短信依次投递到所有「已启用且关键词命中」的渠道，每个渠道独立重试（HTTP 渠道失败重试 3 次，SMTP 认证失败不重试），任一渠道失败不影响其它渠道；日志逐渠道记录成功/失败。
-- **关键词路由**：每个渠道可配置关键词（逗号/分号/换行分隔，留空 = 全部转发），匹配「发件人 + 正文」，命中任一关键词即转发该渠道；可实现如「验证码 → Bark」「银行 → Telegram」的按内容分流。
-- **渠道**：
-  - Bark：POST JSON 到 `/<key>`（`title / body / group / isArchive`），校验返回 `code == 200`。
-  - PushPlus：POST `https://www.pushplus.plus/send`（`token / title / content / template=txt`，可选 `channel`），校验 `code == 200`；支持直接填 token 或完整 send 地址。设置页可选发送渠道：
-    - `公众号(默认)`：不传 `channel`，走默认微信公众号渠道；
-    - `微信ClawBot`：传 `channel=clawbot`（需先在 pushplus 个人中心 → 渠道配置绑定微信 ClawBot；绑定后需主动给 ClawBot 发一条消息激活；官方限制：每下发 10 次及每 24 小时需主动发起一次对话）；
-    - `新消息ClawBot`：传 `channel=cmcc`（中国移动 5G 消息「新消息ClawBot」应用号，免费以短信形式推送到中国移动手机；需先在个人中心 → 渠道配置 → 新消息ClawBot 粘贴 `ak_`/`app_` 开头的 Channel API Key 完成绑定；仅中国移动号码）。
-  - 邮箱：内置 SMTP 客户端（465 隐式 TLS，其他端口 STARTTLS，AUTH LOGIN/PLAIN，RFC 2047 主题 + base64 正文）。
-  - 通用 Webhook：POST JSON（`title / body / text / from / service / time`）。
-  - 飞书：群机器人 Webhook，`msg_type=text`；可选加签密钥（`timestamp + "\n" + secret` 作 HMAC-SHA256 key 签名）。
-  - 企业微信：群机器人 Webhook，`msgtype=text`（正文按 1800 字节 UTF-8 安全截断），校验 `errcode == 0`。
-  - 钉钉：群机器人 Webhook，`msgtype=text`；可选加签（`timestamp(ms) + "\n" + secret` 作消息、secret 作 HMAC 密钥，签名 URL 编码后拼到 URL），校验 `errcode == 0`。
-  - Telegram：`https://api.telegram.org/bot<token>/sendMessage`（`chat_id / text`，3800 字符安全截断），校验 `ok == true`。
-- **守护存活可见性**：守护进程每 3 秒写一次 `helper.status` 心跳（pid / sent / fail / rowid / channels / started / time）；App 状态栏显示「PID · 心跳 N 秒前 · 已运行时长」，心跳超过 30 秒显示 `⚠ 守护进程在但心跳已停`；守护未运行但配置为运行状态时状态文字变红并显示上次心跳时间。
-- **界面**：每个渠道一张卡片（启用开关 + 关键词路由 + 渠道字段）；所有输入框保留长按「粘贴」，但不再显示独立的粘贴按钮。
-- **配置迁移**：v2 首次启动会把 v1 的单通道配置（`mode + url` / SMTP）自动迁移为对应的已启用渠道，旧配置不丢。
+## 项目结构
 
-## v2.1 更新
+| 文件 | 说明 |
+|---|---|
+| `main.m` | 程序入口：`--daemon` 进入后台守护进程，否则启动 UIKit 界面 |
+| `UI.h` / `UI.m` | `PasteTextField`（保留长按粘贴，无独立粘贴按钮）、多渠道配置界面、`AppDelegate` |
+| `ForwardEngine.h` / `ForwardEngine.m` | 配置读写、渠道选择/关键词路由、启停、kqueue 监听、各渠道推送、守护心跳与状态 |
+| `SMSStore.h` / `SMSStore.m` | 只读 `sms.db` 读取器（表结构自适应、增量查询、attributedBody 解析） |
+| `SMTPClient.h` / `SMTPClient.m` | 精简 SMTP 客户端（465 隐式 TLS / 其他端口 STARTTLS，AUTH LOGIN/PLAIN） |
+| `Common.h` / `Common.m` | 渠道与配置键常量、字符串/时间/UTF-8 截断/HMAC-SHA256 工具、共享状态与守护进程管理 |
+| `Info.plist` | 应用信息（`NSAllowsArbitraryLoads`） |
+| `entitlements.plist` | TrollStore 保留的 entitlements：`platform-application`、`no-sandbox`、`storage.Messages`、`storage.MessagesMetaData` |
+| `build.sh` | Linux 交叉编译脚本 |
+| `.github/workflows/build-ipa.yml` | GitHub Actions 云端编译 IPA 工作流 |
 
-- PushPlus 渠道新增发送渠道选择：`公众号(默认)` / `微信ClawBot`（`channel=clawbot`）/ `新消息ClawBot`（`channel=cmcc`）。
-- PushPlus 请求体会在选择了 ClawBot 时附加 `"channel": "clawbot" | "cmcc"`，其余字段（`token / title / content / template=txt`）不变；选择默认时不传 `channel`，兼容原有公众号推送。
+## 常见问题
 
-## v2.0 更新
+**Q：支持哪些系统？需要越狱吗？**
+需要 iOS 15.0+ 并安装 **TrollStore**（利用其提供的任意 entitlements 读取短信数据库），不需要越狱。
 
-- 新增渠道：飞书、企业微信、钉钉、Telegram；支持同一短信同时推送到多个渠道（所有已启用且关键词命中的渠道依次投递、独立重试）。
-- 新增按渠道的「关键词路由」（匹配发件人 + 正文，逗号/分号/换行分隔，留空全部转发）。
-- 设置界面改为每渠道独立开关 + 字段 + 关键词卡片；支持同时配置并启停多个渠道；发送测试推送会发送到所有已启用渠道并逐渠道反馈结果。
-- 移除输入框右侧「粘贴」按钮，恢复长按粘贴；保留安全输入框的粘贴能力。
-- 新增守护进程心跳状态：每 3 秒刷新 `helper.status`，App 显示心跳时间与运行时长、心跳超时告警、上次心跳时间；渠道与推送计数改为按「次」统计（成功/失败次数）。
-- 配置读写改为扁平键值字典，新增 v1 → v2 自动迁移。
+**Q：为什么状态栏显示「数据库：无法读取」？**
+确认 IPA 是由 TrollStore 安装且 `entitlements.plist` 中的四项权限已保留；如果使用其他签名工具安装，应用无法读取 `/var/mobile/Library/SMS/sms.db`。
 
-## 历史版本
+**Q：为什么守护进程会停止？**
+TrollStore 环境没有 launchd，系统重启、内存回收或手动杀进程都会导致守护退出。重新打开 App 会自动恢复，状态栏会显示上次心跳时间。
 
-- v1.5：后台守护进程改为 kqueue 事件驱动（监听 `sms.db-wal`，300ms 去抖，WAL 截断/重建自动重开，10 秒兜底轮询）。
-- v1.4：移除音频保活，改为独立 `--daemon` 辅助进程，`lastRowid` 跨进程一致。
-- v1.3：修复 PushPlus 纯 token 校验。
-- v1.2：输入框长按粘贴修复。
+**Q：为什么新短信没有转发？**
+依次检查：
+1. 是否开启至少一个渠道并开启对应开关；
+2. 该渠道的关键词路由是否命中（日志会提示「未命中任何渠道关键词，已跳过」）；
+3. 全局「只转发验证码短信」「只转发 SMS」是否误过滤；
+4. 是否首次启动时位于历史短信之后（首次启动默认跳过历史短信）；
+5. 日志中查看具体渠道的失败原因。
+
+**Q：邮箱推送失败提示 535？**
+QQ/163 等邮箱需要使用「授权码 / 应用专用密码」，不是登录密码；确认已开启 SMTP 服务。
+
+**Q：为什么 PushPlus 的 ClawBot 偶尔收不到？**
+微信 ClawBot 有官方限制：绑定后需主动发起对话，每下发 10 次及每 24 小时需要主动发起一次对话。需要稳定触达建议使用「新消息ClawBot」（cmcc，仅中国移动）或飞书/钉钉/企业微信/Telegram。
+
+**Q：短信正文为空或异常？**
+部分是 iMessage 或带 `attributedBody` 的记录；可在日志中确认服务类型，或关闭「只转发 SMS」对比。
+
+**Q：配置和短信内容会上传到第三方吗？**
+不会。App 没有自建服务器，短信只发送到你配置的渠道地址；PushPlus/Bark/飞书等由对应平台接收。所有配置（含 SMTP 授权码、Bot Token 等）以明文保存在本机，请自行妥善保管设备。
+
+## 版本历史
+
+- **v2.1**：PushPlus 新增发送渠道选择（公众号 / 微信ClawBot / 新消息ClawBot，`channel=clawbot|cmcc`）。
+- **v2.0**：支持多渠道同时推送；新增飞书、企业微信、钉钉、Telegram；每渠道关键词路由；守护进程心跳与存活状态显示；去掉粘贴按钮恢复长按粘贴；v1 配置自动迁移。
+- **v1.5**：后台守护改为 kqueue 事件驱动，WAL 重置自动恢复，10 秒兜底轮询。
+- **v1.4**：移除静音音频保活，改为独立 `--daemon` 子进程，`lastRowid` 跨进程一致。
+- **v1.3**：修复 PushPlus 纯 token 校验。
+- **v1.2**：输入框长按粘贴修复。
+
+## 安全与免责声明
+
+- 本项目仅用于个人学习、技术研究与自有设备的短信转发，请勿用于发送垃圾信息、非法获取验证码或其他违法用途。
+- 短信内容属于高度敏感信息，请确保你配置的推送渠道与网络环境可信；建议使用 HTTPS 地址，并妥善保管设备与配置。
+- TrollStore 安装的 App 带有较高权限（无沙盒、可读短信数据库），请仅安装你信任来源的 IPA。
+- 使用本项目产生的任何后果由使用者自行承担。
+
+## 致谢
+
+- [TrollStore](https://github.com/opa334/TrollStore) 提供的永久签名与任意 entitlements 能力
+- [theos](https://theos.dev/) 提供的 iOS SDK 与构建工具链
+- 所有开源社区中分享 iOS 短信数据库结构与推送接口文档的开发者
